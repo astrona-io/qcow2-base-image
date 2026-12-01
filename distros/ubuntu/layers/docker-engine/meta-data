@@ -1,0 +1,2 @@
+instance-id: docker-engine-layer-base
+local-hostname: ubuntu-docker-engine

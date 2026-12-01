@@ -1,0 +1,206 @@
+#cloud-config
+
+# Layer: docker-engine. Applied on top of a finished base image (fresh
+# instance-id, so cloud-init re-runs even though the disk was already
+# sysprepped).
+#
+# For the Docker fundamentals course: the official Docker Engine from
+# Docker's own apt repository (not Ubuntu's docker.io package -- that is the
+# separate `docker` layer, which stays as it is), plus the images the course
+# labs run, already pulled so labs never hit Docker Hub's pull rate limit.
+#
+# What this layer ships:
+#   - docker-ce, docker-ce-cli, containerd.io, docker-buildx-plugin and
+#     docker-compose-plugin from https://download.docker.com/linux/ubuntu
+#     (noble stable), pinned to the exact versions below and held. The apt
+#     repository's signing key is checked against Docker's published
+#     fingerprint before apt trusts it.
+#   - docker.service and containerd.service enabled and running.
+#   - The users `ubuntu` and `student` (the account astrona labs log the
+#     learner in as; astrona's cloud-init finds it already there and only
+#     adds its SSH key and sudo rule) in the docker group, so `docker` works
+#     without sudo.
+#   - The lab images (lab_image lines below), pulled by tag. Every one is
+#     started once at build time; the build fails if one cannot run.
+#
+# Labs must use exactly these tags (for example nginx:1.30.8-alpine, not
+# nginx or nginx:latest) to run without a pull. The list with digests is in
+# /etc/astrona-docker/images.txt inside the image.
+
+output:
+  all: '| tee -a /var/log/cloud-init-output.log /dev/tty1'
+
+# Base image already created the primary user; re-declaring ssh_authorized_keys
+# re-injects a fresh key since sysprep wiped the old one.
+users:
+  - name: ubuntu
+    ssh_authorized_keys:
+      - ${SSH_KEY}
+
+package_update: true
+
+packages:
+  - ca-certificates
+  - curl
+  - gnupg
+  - jq
+
+write_files:
+  - path: /usr/local/share/astrona-docker/build.sh
+    permissions: '0755'
+    content: |
+      #!/usr/bin/env bash
+      # Build-time provisioning for the docker-engine layer. Runs once, from
+      # cloud-init runcmd, while the build VM still has network access.
+      set -euxo pipefail
+      export DEBIAN_FRONTEND=noninteractive
+
+      # Docker's release signing key, as published in
+      # https://docs.docker.com/engine/install/ubuntu/
+      DOCKER_KEY_FINGERPRINT=9DC858229FC7DD38854AE2D88D81803C0EBFCD88
+      # Exact versions from https://download.docker.com/linux/ubuntu/dists/noble/stable/
+      # (the same for amd64 and arm64).
+      DOCKER_CE_VERSION=5:29.10.1-1~ubuntu.24.04~noble
+      CONTAINERD_VERSION=2.4.2-4~ubuntu.24.04~noble
+      BUILDX_VERSION=0.39.1-1~ubuntu.24.04~noble
+      COMPOSE_VERSION=5.8.1-1~ubuntu.24.04~noble
+
+      # Ubuntu's own container packages conflict with docker-ce; none are in
+      # the base image, but make sure.
+      for pkg in docker.io docker-doc docker-compose docker-compose-v2 podman-docker containerd runc; do
+        if dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q 'install ok installed'; then
+          apt-get remove -y "$pkg"
+        fi
+      done
+
+      # --- Docker apt repository ---------------------------------------------
+      keyring=/etc/apt/keyrings/docker.asc
+      key_tmp=$(mktemp)
+      install -d -m 0755 /etc/apt/keyrings
+      curl -fsSL -o "$key_tmp" https://download.docker.com/linux/ubuntu/gpg
+      key_fpr=$(gpg --show-keys --with-colons "$key_tmp" | awk -F: '$1 == "fpr" { print $10; exit }')
+      test "$key_fpr" = "$DOCKER_KEY_FINGERPRINT"
+      install -m 0644 "$key_tmp" "$keyring"
+      rm -f "$key_tmp"
+      arch=$(dpkg --print-architecture)
+      echo "deb [arch=$arch signed-by=$keyring] https://download.docker.com/linux/ubuntu noble stable" \
+        > /etc/apt/sources.list.d/docker.list
+      apt-get update
+
+      # --- Docker Engine -----------------------------------------------------
+      apt-get install -y \
+        "docker-ce=$DOCKER_CE_VERSION" \
+        "docker-ce-cli=$DOCKER_CE_VERSION" \
+        "containerd.io=$CONTAINERD_VERSION" \
+        "docker-buildx-plugin=$BUILDX_VERSION" \
+        "docker-compose-plugin=$COMPOSE_VERSION"
+      apt-mark hold docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+      test "$(dpkg-query -W -f='${Version}' docker-ce)" = "$DOCKER_CE_VERSION"
+      test "$(dpkg-query -W -f='${Version}' docker-ce-cli)" = "$DOCKER_CE_VERSION"
+      test "$(dpkg-query -W -f='${Version}' containerd.io)" = "$CONTAINERD_VERSION"
+      test "$(dpkg-query -W -f='${Version}' docker-buildx-plugin)" = "$BUILDX_VERSION"
+      test "$(dpkg-query -W -f='${Version}' docker-compose-plugin)" = "$COMPOSE_VERSION"
+      systemctl enable --now containerd.service docker.service
+      for _ in $(seq 1 30); do
+        docker info >/dev/null 2>&1 && break
+        sleep 2
+      done
+      docker version
+      docker buildx version
+      docker compose version
+
+      # --- Users -------------------------------------------------------------
+      if ! getent passwd student >/dev/null; then
+        useradd --create-home --shell /bin/bash student
+      fi
+      usermod -aG docker ubuntu
+      usermod -aG docker student
+
+      # --- Lab images --------------------------------------------------------
+      # Pulled by tag, then started once with a command that proves the image
+      # runs (an image whose layers did not unpack fails here, not in a lab).
+      lab_images=()
+      lab_image() {
+        local image=$1
+        shift
+        docker pull "$image"
+        docker run --rm --network none --entrypoint "$1" "$image" "${@:2}" >/dev/null
+        echo "image run check passed: $image"
+        lab_images+=("$image")
+      }
+      lab_image docker.io/library/hello-world:latest /hello
+      lab_image docker.io/library/registry:3.1.2 registry --version
+      lab_image docker.io/library/nginx:1.30.8-alpine nginx -v
+      lab_image docker.io/library/busybox:1.37.0 busybox true
+      lab_image docker.io/library/alpine:3.24.4 cat /etc/alpine-release
+      lab_image docker.io/library/python:3.14.10-slim python -c 'print(1)'
+      lab_image docker.io/library/node:26.14.0-alpine node --version
+      lab_image docker.io/library/postgres:18.7-alpine postgres --version
+      lab_image docker.io/library/redis:8.8.4-alpine redis-server --version
+
+      # End to end: the lab registry, a push to it, a pull back.
+      docker run -d --name astrona-registry-check -p 127.0.0.1:5000:5000 docker.io/library/registry:3.1.2
+      for _ in $(seq 1 30); do
+        curl -fsS -o /dev/null http://127.0.0.1:5000/v2/ 2>/dev/null && break
+        sleep 1
+      done
+      docker tag docker.io/library/alpine:3.24.4 localhost:5000/astrona-check:1
+      docker push localhost:5000/astrona-check:1
+      docker image rm localhost:5000/astrona-check:1
+      docker pull localhost:5000/astrona-check:1
+      docker image rm localhost:5000/astrona-check:1
+      docker rm -f astrona-registry-check
+
+      # Build (buildx, default docker driver) and Compose, offline, from the
+      # pre-pulled images only.
+      check_dir=$(mktemp -d)
+      printf 'FROM docker.io/library/alpine:3.24.4\nRUN echo built > /built\nCMD ["cat", "/built"]\n' > "$check_dir/Dockerfile"
+      docker build --pull=false -t astrona-build-check:1 "$check_dir"
+      test "$(docker run --rm astrona-build-check:1)" = built
+      docker image rm astrona-build-check:1
+      cat > "$check_dir/compose.yaml" <<'COMPOSE'
+      services:
+        cache:
+          image: docker.io/library/redis:8.8.4-alpine
+          pull_policy: never
+      COMPOSE
+      docker compose -p astrona-compose-check -f "$check_dir/compose.yaml" up -d --wait
+      docker compose -p astrona-compose-check -f "$check_dir/compose.yaml" exec -T cache redis-cli ping | grep -qx PONG
+      docker compose -p astrona-compose-check -f "$check_dir/compose.yaml" down --volumes
+      rm -rf "$check_dir"
+      docker builder prune -af
+
+      # Nothing but the lab images is left behind.
+      test -z "$(docker ps -aq)"
+      for image in "${lab_images[@]}"; do
+        docker image inspect "$image" >/dev/null
+      done
+
+      # --- Record what this image contains -----------------------------------
+      install -d -m 0755 /etc/astrona-docker
+      {
+        echo "DOCKER_CE_VERSION=$DOCKER_CE_VERSION"
+        echo "CONTAINERD_VERSION=$CONTAINERD_VERSION"
+        echo "BUILDX_VERSION=$BUILDX_VERSION"
+        echo "COMPOSE_VERSION=$COMPOSE_VERSION"
+      } > /etc/astrona-docker/versions.env
+      docker image ls --digests --format '{{.Repository}}:{{.Tag}} {{.Digest}}' | sort > /etc/astrona-docker/images.txt
+      cat /etc/astrona-docker/versions.env /etc/astrona-docker/images.txt
+
+runcmd:
+  - /usr/local/share/astrona-docker/build.sh
+  - |
+    cat << 'EOF' > /etc/update-motd.d/99-astrona-docker
+    #!/bin/sh
+    . /etc/astrona-docker/versions.env
+    echo "======================================================================"
+    echo "  DOCKER PRACTICE IMAGE"
+    echo "======================================================================"
+    echo " Docker Engine $DOCKER_CE_VERSION (download.docker.com)"
+    echo " Pre-pulled images (use these exact tags): docker image ls"
+    echo "======================================================================"
+    EOF
+    chmod +x /etc/update-motd.d/99-astrona-docker
+
+# No power_state reboot here on purpose -- see distros/ubuntu/user-data.template
+# for why: it would race astroimg pipeline's automated post-cloud-init sysprep.
