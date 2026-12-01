@@ -1,0 +1,206 @@
+#cloud-config
+
+# Layer: kind. Applied on top of a finished base image (fresh instance-id,
+# so cloud-init re-runs even though the disk was already sysprepped).
+#
+# For the Kubernetes fundamentals course's "create your own cluster" labs:
+# Docker Engine, kind and kubectl, with kind's default node image already
+# pulled so `kind create cluster` starts without touching Docker Hub.
+#
+# What this layer ships:
+#   - Docker Engine from download.docker.com, installed exactly like the
+#     docker-engine layer (same pinned versions, same key fingerprint check),
+#     enabled and running; users `ubuntu` and `student` in the docker group.
+#   - kind at /usr/local/bin/kind and kubectl at /usr/local/bin/kubectl,
+#     release binaries checked against pinned sha256 values, plus bash
+#     completion for both.
+#   - kind's default node image for this kind release, pulled by digest and
+#     also tagged kindest/node:<version>, and the registry image for the
+#     "local registry" pattern. Nothing else is pre-pulled.
+#   - inotify limits raised (/etc/sysctl.d/90-astrona-kind.conf) so
+#     multi-node clusters do not hit "too many open files".
+#   - No cluster: the build creates one, checks it, and deletes it.
+#
+# A plain `kind create cluster` uses the pre-pulled node image. Labs that
+# pass --image must use the exact reference in /etc/astrona-kind/versions.env.
+
+output:
+  all: '| tee -a /var/log/cloud-init-output.log /dev/tty1'
+
+# Base image already created the primary user; re-declaring ssh_authorized_keys
+# re-injects a fresh key since sysprep wiped the old one.
+users:
+  - name: ubuntu
+    ssh_authorized_keys:
+      - ${SSH_KEY}
+
+package_update: true
+
+packages:
+  - ca-certificates
+  - curl
+  - gnupg
+  - jq
+  - bash-completion
+
+write_files:
+  - path: /etc/sysctl.d/90-astrona-kind.conf
+    permissions: '0644'
+    content: |
+      # kind nodes run kubelet, containerd and the control plane in
+      # containers that share the host's inotify limits.
+      fs.inotify.max_user_watches = 524288
+      fs.inotify.max_user_instances = 512
+  - path: /usr/local/share/astrona-kind/build.sh
+    permissions: '0755'
+    content: |
+      #!/usr/bin/env bash
+      # Build-time provisioning for the kind layer. Runs once, from
+      # cloud-init runcmd, while the build VM still has network access.
+      set -euxo pipefail
+      export DEBIAN_FRONTEND=noninteractive
+
+      # Docker Engine pins: keep in step with distros/ubuntu/layers/docker-engine.
+      DOCKER_KEY_FINGERPRINT=9DC858229FC7DD38854AE2D88D81803C0EBFCD88
+      DOCKER_CE_VERSION=5:29.10.1-1~ubuntu.24.04~noble
+      CONTAINERD_VERSION=2.4.2-4~ubuntu.24.04~noble
+      BUILDX_VERSION=0.39.1-1~ubuntu.24.04~noble
+      COMPOSE_VERSION=5.8.1-1~ubuntu.24.04~noble
+
+      # https://github.com/kubernetes-sigs/kind/releases/tag/v0.33.0
+      KIND_VERSION=v0.33.0
+      declare -A KIND_SHA256=(
+        [amd64]=aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+        [arm64]=20022bee6cfcd5086cb7234d218e3454e6090022f2a8f55d1fa7fcf42c3867a2
+      )
+      # kind v0.33.0's default node image (from its release notes).
+      KIND_NODE_TAG=kindest/node:v1.37.0
+      KIND_NODE_DIGEST=sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+      # https://dl.k8s.io/release/v1.37.3/bin/linux/<arch>/kubectl.sha256
+      KUBECTL_VERSION=v1.37.3
+      declare -A KUBECTL_SHA256=(
+        [amd64]=9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c
+        [arm64]=da160b41491cc5c5e575d78bb665810fb900f70fad666d834094b24ec56d304f
+      )
+      REGISTRY_IMAGE=docker.io/library/registry:3.1.2
+      arch=$(dpkg --print-architecture)
+
+      sysctl --system >/dev/null
+      test "$(sysctl -n fs.inotify.max_user_instances)" -ge 512
+
+      # --- Docker Engine (same as the docker-engine layer) ---------------------
+      for pkg in docker.io docker-doc docker-compose docker-compose-v2 podman-docker containerd runc; do
+        if dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q 'install ok installed'; then
+          apt-get remove -y "$pkg"
+        fi
+      done
+      keyring=/etc/apt/keyrings/docker.asc
+      key_tmp=$(mktemp)
+      install -d -m 0755 /etc/apt/keyrings
+      curl -fsSL -o "$key_tmp" https://download.docker.com/linux/ubuntu/gpg
+      key_fpr=$(gpg --show-keys --with-colons "$key_tmp" | awk -F: '$1 == "fpr" { print $10; exit }')
+      test "$key_fpr" = "$DOCKER_KEY_FINGERPRINT"
+      install -m 0644 "$key_tmp" "$keyring"
+      rm -f "$key_tmp"
+      echo "deb [arch=$arch signed-by=$keyring] https://download.docker.com/linux/ubuntu noble stable" \
+        > /etc/apt/sources.list.d/docker.list
+      apt-get update
+      apt-get install -y \
+        "docker-ce=$DOCKER_CE_VERSION" \
+        "docker-ce-cli=$DOCKER_CE_VERSION" \
+        "containerd.io=$CONTAINERD_VERSION" \
+        "docker-buildx-plugin=$BUILDX_VERSION" \
+        "docker-compose-plugin=$COMPOSE_VERSION"
+      apt-mark hold docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+      test "$(dpkg-query -W -f='${Version}' docker-ce)" = "$DOCKER_CE_VERSION"
+      test "$(dpkg-query -W -f='${Version}' containerd.io)" = "$CONTAINERD_VERSION"
+      systemctl enable --now containerd.service docker.service
+      for _ in $(seq 1 30); do
+        docker info >/dev/null 2>&1 && break
+        sleep 2
+      done
+      docker version
+
+      if ! getent passwd student >/dev/null; then
+        useradd --create-home --shell /bin/bash student
+      fi
+      usermod -aG docker ubuntu
+      usermod -aG docker student
+
+      # --- kind and kubectl ------------------------------------------------------
+      dl=$(mktemp -d)
+      curl -fsSL -o "$dl/kind" \
+        "https://github.com/kubernetes-sigs/kind/releases/download/$KIND_VERSION/kind-linux-$arch"
+      echo "${KIND_SHA256[$arch]}  $dl/kind" | sha256sum -c -
+      curl -fsSL -o "$dl/kubectl" \
+        "https://dl.k8s.io/release/$KUBECTL_VERSION/bin/linux/$arch/kubectl"
+      echo "${KUBECTL_SHA256[$arch]}  $dl/kubectl" | sha256sum -c -
+      install -m 0755 "$dl/kind" /usr/local/bin/kind
+      install -m 0755 "$dl/kubectl" /usr/local/bin/kubectl
+      rm -rf "$dl"
+      kind version | grep -qF "$KIND_VERSION"
+      kubectl version --client | grep -qF "$KUBECTL_VERSION"
+      install -d -m 0755 /etc/bash_completion.d
+      kind completion bash > /etc/bash_completion.d/kind
+      kubectl completion bash > /etc/bash_completion.d/kubectl
+
+      # --- Images ----------------------------------------------------------------
+      docker pull "$KIND_NODE_TAG@$KIND_NODE_DIGEST"
+      docker tag "$KIND_NODE_TAG@$KIND_NODE_DIGEST" "$KIND_NODE_TAG"
+      docker pull "$REGISTRY_IMAGE"
+      docker run --rm --network none --entrypoint registry "$REGISTRY_IMAGE" --version >/dev/null
+
+      # --- A cluster end to end, then gone ---------------------------------------
+      # Runs as student, like a lab would, with the default (pre-pulled) image.
+      kcfg=$(mktemp)
+      chown student:student "$kcfg"
+      runuser -u student -- env HOME=/home/student KUBECONFIG="$kcfg" \
+        kind create cluster --name astrona-check --wait 20m
+      runuser -u student -- env HOME=/home/student KUBECONFIG="$kcfg" \
+        kubectl wait --for=condition=Ready node --all --timeout=300s
+      runuser -u student -- env HOME=/home/student KUBECONFIG="$kcfg" \
+        kubectl get nodes -o wide
+      test "$(runuser -u student -- env HOME=/home/student KUBECONFIG="$kcfg" \
+        kubectl get nodes -o jsonpath='{.items[0].status.nodeInfo.kubeletVersion}')" = "${KIND_NODE_TAG#kindest/node:}"
+      runuser -u student -- env HOME=/home/student KUBECONFIG="$kcfg" \
+        kind delete cluster --name astrona-check
+      rm -f "$kcfg"
+      rm -rf /home/student/.kube
+
+      # Nothing but the images is left behind.
+      test -z "$(docker ps -aq)"
+      test -z "$(docker network ls -q --filter name='^kind$')" || docker network rm kind
+      docker volume prune -af
+      docker image inspect "$KIND_NODE_TAG" "$REGISTRY_IMAGE" >/dev/null
+
+      # --- Record what this image contains -----------------------------------
+      install -d -m 0755 /etc/astrona-kind
+      {
+        echo "DOCKER_CE_VERSION=$DOCKER_CE_VERSION"
+        echo "CONTAINERD_VERSION=$CONTAINERD_VERSION"
+        echo "KIND_VERSION=$KIND_VERSION"
+        echo "KIND_NODE_IMAGE=$KIND_NODE_TAG@$KIND_NODE_DIGEST"
+        echo "KUBECTL_VERSION=$KUBECTL_VERSION"
+        echo "REGISTRY_IMAGE=$REGISTRY_IMAGE"
+      } > /etc/astrona-kind/versions.env
+      docker image ls --digests --format '{{.Repository}}:{{.Tag}} {{.Digest}}' | sort > /etc/astrona-kind/images.txt
+      cat /etc/astrona-kind/versions.env /etc/astrona-kind/images.txt
+
+runcmd:
+  - /usr/local/share/astrona-kind/build.sh
+  - |
+    cat << 'EOF' > /etc/update-motd.d/99-astrona-kind
+    #!/bin/sh
+    . /etc/astrona-kind/versions.env
+    echo "======================================================================"
+    echo "  KIND PRACTICE IMAGE"
+    echo "======================================================================"
+    echo " kind $KIND_VERSION, kubectl $KUBECTL_VERSION, Docker Engine"
+    echo " Node image (pre-pulled): $KIND_NODE_IMAGE"
+    echo " Start a cluster: kind create cluster"
+    echo "======================================================================"
+    EOF
+    chmod +x /etc/update-motd.d/99-astrona-kind
+
+# No power_state reboot here on purpose -- see distros/ubuntu/user-data.template
+# for why: it would race astroimg pipeline's automated post-cloud-init sysprep.
