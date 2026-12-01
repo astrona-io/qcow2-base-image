@@ -1,0 +1,352 @@
+#cloud-config
+
+# Layer: git. Applied on top of a finished base image (fresh instance-id,
+# so cloud-init re-runs even though the disk was already sysprepped).
+#
+# For the Git fundamentals course: git itself, plus a local Gitea server that
+# a lab can turn into a "remote" (users, organisations, repositories, pull
+# requests) in seconds, with no network access at lab time.
+#
+# What this layer ships:
+#   - git from the Ubuntu archive (GIT_VERSION below), pinned and held.
+#   - Gitea (GITEA_VERSION below): the official release binary for this arch
+#     at /usr/local/bin/gitea, checked against the SHA-256 pinned below
+#     (the same digest dl.gitea.com and the GitHub release publish).
+#   - gitea.service (systemd), running as the system user `git`, configured
+#     in /etc/gitea/app.ini: SQLite database, HTTP on port 3000
+#     (ROOT_URL http://localhost:3000/), Gitea's built-in SSH server on port
+#     2222 (the system sshd on port 22 is not touched), OFFLINE_MODE on,
+#     mail off, INSTALL_LOCK on (no web installer).
+#
+# The service ships DISABLED and STOPPED, with no data: no database, no users,
+# no repositories, and empty secrets in app.ini. Every VM generates its own
+# SECRET_KEY, INTERNAL_TOKEN and JWT_SECRET on the first start
+# (/usr/local/sbin/astrona-gitea-secrets, an ExecStartPre of gitea.service),
+# so no two lab VMs share a secret.
+#
+# A lab bootstrap creates the admin user and starts Gitea in one step, as root:
+#
+#   astrona-gitea-setup --admin-user gitadmin --admin-password 'S3cret-pass' \
+#     [--admin-email gitadmin@example.com]
+#
+# It enables and starts gitea.service, waits for /api/healthz, and creates the
+# admin user (idempotent). The same steps by hand:
+#
+#   systemctl enable --now gitea
+#   cd /var/lib/gitea && runuser -u git -- gitea --config /etc/gitea/app.ini \
+#     --work-path /var/lib/gitea admin user create --admin --username NAME \
+#     --password PASS --email EMAIL --must-change-password=false
+#
+# More users and repositories are then one API call each, for example:
+#   curl -u NAME:PASS -H 'Content-Type: application/json' \
+#     -d '{"name":"demo","auto_init":true}' http://localhost:3000/api/v1/user/repos
+
+output:
+  all: '| tee -a /var/log/cloud-init-output.log /dev/tty1'
+
+# Base image already created the primary user; re-declaring ssh_authorized_keys
+# re-injects a fresh key since sysprep wiped the old one.
+users:
+  - name: ubuntu
+    ssh_authorized_keys:
+      - ${SSH_KEY}
+
+package_update: true
+
+packages:
+  - ca-certificates
+  - curl
+  - jq
+
+write_files:
+  # Pristine configuration. The build installs it as /etc/gitea/app.ini and
+  # restores it after the build-time check, so the image ships with empty
+  # secrets and the per-VM secrets are generated on the first start.
+  - path: /usr/local/share/astrona-gitea/app.ini
+    permissions: '0644'
+    content: |
+      APP_NAME = Astrona Git
+      RUN_USER = git
+      RUN_MODE = prod
+      WORK_PATH = /var/lib/gitea
+
+      [server]
+      PROTOCOL = http
+      HTTP_ADDR = 0.0.0.0
+      HTTP_PORT = 3000
+      DOMAIN = localhost
+      ROOT_URL = http://localhost:3000/
+      APP_DATA_PATH = /var/lib/gitea/data
+      DISABLE_SSH = false
+      START_SSH_SERVER = true
+      SSH_DOMAIN = localhost
+      SSH_PORT = 2222
+      SSH_LISTEN_HOST = 0.0.0.0
+      SSH_LISTEN_PORT = 2222
+      LFS_START_SERVER = false
+      OFFLINE_MODE = true
+
+      [database]
+      DB_TYPE = sqlite3
+      PATH = /var/lib/gitea/data/gitea.db
+
+      [repository]
+      ROOT = /var/lib/gitea/data/gitea-repositories
+
+      [security]
+      INSTALL_LOCK = true
+      SECRET_KEY =
+      INTERNAL_TOKEN =
+
+      [oauth2]
+      JWT_SECRET =
+
+      [service]
+      DISABLE_REGISTRATION = false
+      REQUIRE_SIGNIN_VIEW = false
+      DEFAULT_KEEP_EMAIL_PRIVATE = false
+      ENABLE_NOTIFY_MAIL = false
+
+      [mailer]
+      ENABLED = false
+
+      [session]
+      PROVIDER = file
+
+      [log]
+      MODE = console
+      LEVEL = info
+      ROOT_PATH = /var/lib/gitea/log
+
+  - path: /etc/systemd/system/gitea.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Gitea (Git with a cup of tea)
+      After=network.target
+
+      [Service]
+      Type=simple
+      User=git
+      Group=git
+      WorkingDirectory=/var/lib/gitea/
+      # "+" runs the secret generator as root: it edits /etc/gitea/app.ini.
+      ExecStartPre=+/usr/local/sbin/astrona-gitea-secrets
+      ExecStart=/usr/local/bin/gitea web --config /etc/gitea/app.ini --work-path /var/lib/gitea
+      Restart=always
+      RestartSec=2s
+      Environment=USER=git HOME=/home/git GITEA_WORK_DIR=/var/lib/gitea
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /usr/local/sbin/astrona-gitea-secrets
+    permissions: '0755'
+    content: |
+      #!/usr/bin/env bash
+      # Fills SECRET_KEY, INTERNAL_TOKEN and JWT_SECRET in /etc/gitea/app.ini
+      # when they are empty, so every VM gets its own secrets. Runs as root
+      # before each start of gitea.service; a key that already has a value is
+      # left alone.
+      set -euo pipefail
+      ini=/etc/gitea/app.ini
+      for key in SECRET_KEY INTERNAL_TOKEN JWT_SECRET; do
+        if grep -qE "^${key}[[:space:]]*=[[:space:]]*$" "$ini"; then
+          value=$(/usr/local/bin/gitea generate secret "$key")
+          # Only a plain token goes into the sed replacement below.
+          if ! [[ "$value" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "unexpected characters in generated $key" >&2
+            exit 1
+          fi
+          sed -i -E "s|^${key}[[:space:]]*=[[:space:]]*$|${key} = ${value}|" "$ini"
+        fi
+      done
+      chown root:git "$ini"
+      chmod 0660 "$ini"
+
+  - path: /usr/local/sbin/astrona-gitea-setup
+    permissions: '0755'
+    content: |
+      #!/usr/bin/env bash
+      # Starts the local Gitea server and creates its admin user. Run it from
+      # a lab or playground bootstrap, as root:
+      #
+      #   astrona-gitea-setup --admin-user NAME --admin-password PASS [--admin-email EMAIL]
+      #
+      # Running it again only makes sure the service runs and the user exists.
+      # Gitea listens on http://localhost:3000/ (web and API) and on port 2222
+      # (Git over SSH, Gitea's built-in server).
+      set -euo pipefail
+
+      user=""
+      password=""
+      email=""
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --admin-user) user=$2; shift 2 ;;
+          --admin-password) password=$2; shift 2 ;;
+          --admin-email) email=$2; shift 2 ;;
+          *) echo "unknown argument: $1" >&2; exit 2 ;;
+        esac
+      done
+      if [ -z "$user" ] || [ -z "$password" ]; then
+        echo "usage: astrona-gitea-setup --admin-user NAME --admin-password PASS [--admin-email EMAIL]" >&2
+        exit 2
+      fi
+      if ! [[ "$user" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+        echo "invalid user name: $user" >&2
+        exit 2
+      fi
+      if [ "$(id -u)" -ne 0 ]; then
+        echo "run as root" >&2
+        exit 1
+      fi
+      email=${email:-$user@example.com}
+
+      systemctl enable --now gitea.service
+      for _ in $(seq 1 120); do
+        curl -fsS -o /dev/null http://127.0.0.1:3000/api/healthz 2>/dev/null && break
+        sleep 1
+      done
+      curl -fsS -o /dev/null http://127.0.0.1:3000/api/healthz
+
+      gitea_cli() {
+        (cd /var/lib/gitea && runuser -u git -- env HOME=/home/git USER=git \
+          /usr/local/bin/gitea --config /etc/gitea/app.ini --work-path /var/lib/gitea "$@")
+      }
+      if ! gitea_cli admin user list | awk 'NR > 1 { print $2 }' | grep -qxF "$user"; then
+        gitea_cli admin user create --admin --username "$user" --password "$password" \
+          --email "$email" --must-change-password=false
+      fi
+      echo "Gitea is running: http://localhost:3000/ (SSH on port 2222), admin user: $user"
+
+  - path: /usr/local/share/astrona-git/build.sh
+    permissions: '0755'
+    content: |
+      #!/usr/bin/env bash
+      # Build-time provisioning for the git layer. Runs once, from cloud-init
+      # runcmd, while the build VM still has network access.
+      set -euxo pipefail
+      export DEBIAN_FRONTEND=noninteractive
+
+      # git from the Ubuntu noble archive (noble-updates/noble-security).
+      GIT_VERSION=1:2.43.0-1ubuntu7.4
+      # https://github.com/go-gitea/gitea/releases/tag/v28.4.0 -- the digests
+      # match both the release assets and dl.gitea.com's .sha256 files.
+      GITEA_VERSION=28.4.0
+      GITEA_SHA256_amd64=154e775bd6bb589fc14cd93a689d8fbc64090aaa3ec537f0e3af298b13c6d386
+      GITEA_SHA256_arm64=5f8aad6a9fdb115170afc6691cb7dcb5f492dea82c5224385622cff093f66dbb
+
+      # --- git ---------------------------------------------------------------
+      apt-get install -y --allow-downgrades "git=$GIT_VERSION"
+      apt-mark hold git
+      test "$(dpkg-query -W -f='${Version}' git)" = "$GIT_VERSION"
+      git --version
+
+      # --- Gitea binary --------------------------------------------------------
+      arch=$(dpkg --print-architecture)
+      case "$arch" in
+        amd64) gitea_sha256=$GITEA_SHA256_amd64 ;;
+        arm64) gitea_sha256=$GITEA_SHA256_arm64 ;;
+        *) echo "no pinned Gitea checksum for $arch" >&2; exit 1 ;;
+      esac
+      gitea_tmp=$(mktemp -d)
+      curl -fsSL -o "$gitea_tmp/gitea" \
+        "https://dl.gitea.com/gitea/${GITEA_VERSION}/gitea-${GITEA_VERSION}-linux-${arch}"
+      echo "$gitea_sha256  $gitea_tmp/gitea" | sha256sum -c -
+      install -m 0755 "$gitea_tmp/gitea" /usr/local/bin/gitea
+      rm -rf "$gitea_tmp"
+      gitea --version | grep -F "$GITEA_VERSION"
+
+      # --- User, directories, configuration ----------------------------------
+      if ! getent passwd git >/dev/null; then
+        adduser --system --shell /bin/bash --gecos 'Git Version Control' \
+          --group --disabled-password --home /home/git git
+      fi
+      reset_gitea_state() {
+        rm -rf /var/lib/gitea
+        install -d -m 0750 -o git -g git /var/lib/gitea /var/lib/gitea/custom \
+          /var/lib/gitea/data /var/lib/gitea/log
+        # Gitea writes app.ini itself only for keys it has to generate;
+        # astrona-gitea-secrets fills those first, but keep it writable for
+        # the git group as the Gitea install guide does.
+        install -d -m 0770 -o root -g git /etc/gitea
+        install -m 0660 -o root -g git /usr/local/share/astrona-gitea/app.ini /etc/gitea/app.ini
+      }
+      reset_gitea_state
+      systemctl daemon-reload
+
+      # --- End to end check ----------------------------------------------------
+      # The documented lab path: setup helper, an API call, a clone and a push.
+      # Afterwards everything is wiped back to the pristine, data-free state.
+      check_user=astrona-check
+      check_password=$(openssl rand -hex 16)
+      /usr/local/sbin/astrona-gitea-setup --admin-user "$check_user" \
+        --admin-password "$check_password" --admin-email check@example.com
+      # Secrets were generated on the first start.
+      for key in SECRET_KEY INTERNAL_TOKEN JWT_SECRET; do
+        grep -qE "^${key} = .+" /etc/gitea/app.ini
+      done
+      # Idempotent: a second run must not fail on the existing user.
+      /usr/local/sbin/astrona-gitea-setup --admin-user "$check_user" \
+        --admin-password "$check_password"
+      curl -fsS -u "$check_user:$check_password" -H 'Content-Type: application/json' \
+        -d '{"name":"check","auto_init":true}' http://127.0.0.1:3000/api/v1/user/repos >/dev/null
+      check_dir=$(mktemp -d)
+      check_url="http://$check_user:$check_password@127.0.0.1:3000/$check_user/check.git"
+      git -c credential.helper= clone "$check_url" "$check_dir/check"
+      (
+        cd "$check_dir/check"
+        echo hello > hello.txt
+        git add hello.txt
+        git -c user.name=check -c user.email=check@example.com commit -m 'build check'
+        git -c credential.helper= push origin HEAD
+      )
+      curl -fsS -u "$check_user:$check_password" \
+        "http://127.0.0.1:3000/api/v1/repos/$check_user/check/contents/hello.txt" | jq -e '.name == "hello.txt"'
+      ss -ltn | grep -E '[:.]2222[[:space:]]'
+      rm -rf "$check_dir"
+
+      # --- Back to pristine: stopped, disabled, no data, empty secrets --------
+      systemctl disable --now gitea.service
+      reset_gitea_state
+      rm -f /home/git/.gitconfig
+      rm -rf /home/git/.ssh
+      for key in SECRET_KEY INTERNAL_TOKEN JWT_SECRET; do
+        grep -qE "^${key} =$" /etc/gitea/app.ini
+      done
+      test -z "$(ls -A /var/lib/gitea/data)"
+      if systemctl is-enabled --quiet gitea.service || systemctl is-active --quiet gitea.service; then
+        echo "gitea.service must ship disabled and stopped" >&2
+        exit 1
+      fi
+
+      # --- Record what this image contains -----------------------------------
+      install -d -m 0755 /etc/astrona-git
+      {
+        echo "GIT_VERSION=$GIT_VERSION"
+        echo "GITEA_VERSION=$GITEA_VERSION"
+        echo "GITEA_HTTP_PORT=3000"
+        echo "GITEA_SSH_PORT=2222"
+      } > /etc/astrona-git/versions.env
+      cat /etc/astrona-git/versions.env
+
+runcmd:
+  - /usr/local/share/astrona-git/build.sh
+  - |
+    cat << 'EOF' > /etc/update-motd.d/99-astrona-git
+    #!/bin/sh
+    . /etc/astrona-git/versions.env
+    echo "======================================================================"
+    echo "  GIT PRACTICE IMAGE"
+    echo "======================================================================"
+    echo " git $GIT_VERSION"
+    echo " Gitea $GITEA_VERSION (off until a lab starts it):"
+    echo "   web/API  http://localhost:$GITEA_HTTP_PORT/"
+    echo "   SSH      ssh://git@localhost:$GITEA_SSH_PORT/<owner>/<repo>.git"
+    echo "======================================================================"
+    EOF
+    chmod +x /etc/update-motd.d/99-astrona-git
+
+# No power_state reboot here on purpose -- see distros/ubuntu/user-data.template
+# for why: it would race astroimg pipeline's automated post-cloud-init sysprep.
