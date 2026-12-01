@@ -2,10 +2,17 @@ image_variant: cloud
 ssh_user: "fedora"
 ssh_password: "fedora"
 
-image_url_template: "https://download.fedoraproject.org/pub/fedora/linux/releases/{{.Release}}/Cloud/{{if eq .Arch \"amd64\"}}x86_64{{else}}aarch64{{end}}/images/Fedora-Cloud-Base-Generic-{{.Release}}-1.7.{{if eq .Arch \"amd64\"}}x86_64{{else}}aarch64{{end}}.qcow2"
-checksum_url_template: "https://download.fedoraproject.org/pub/fedora/linux/releases/{{.Release}}/Cloud/{{if eq .Arch \"amd64\"}}x86_64{{else}}aarch64{{end}}/images/Fedora-Cloud-{{.Release}}-1.7-{{if eq .Arch \"amd64\"}}x86_64{{else}}aarch64{{end}}-CHECKSUM"
+# {{.Build}} is the compose build number in the Cloud image file names; it
+# differs per release, so each release sets its own.
+image_url_template: "https://download.fedoraproject.org/pub/fedora/linux/releases/{{.Release}}/Cloud/{{if eq .Arch \"amd64\"}}x86_64{{else}}aarch64{{end}}/images/Fedora-Cloud-Base-Generic-{{.Release}}-{{.Build}}.{{if eq .Arch \"amd64\"}}x86_64{{else}}aarch64{{end}}.qcow2"
+checksum_url_template: "https://download.fedoraproject.org/pub/fedora/linux/releases/{{.Release}}/Cloud/{{if eq .Arch \"amd64\"}}x86_64{{else}}aarch64{{end}}/images/Fedora-Cloud-{{.Release}}-{{.Build}}-{{if eq .Arch \"amd64\"}}x86_64{{else}}aarch64{{end}}-CHECKSUM"
 
 releases:
   - name: "Fedora Cloud 44"
     os_version: "44"
     os_release: "44"
+    build: "1.7"
+  - name: "Fedora Cloud 45"
+    os_version: "45"
+    os_release: "45"
+    build: "1.4"

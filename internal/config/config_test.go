@@ -146,6 +146,30 @@ func TestResolveFedoraBase(t *testing.T) {
 	checkBaseResolve(t, "fedora", cfg, wantAMD, "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Cloud/aarch64/images/Fedora-Cloud-Base-Generic-44-1.7.aarch64.qcow2")
 }
 
+func TestResolveFedoraPerReleaseBuild(t *testing.T) {
+	cfg := DistroConfig{
+		OSVersion:           "45",
+		OSRelease:           "45",
+		Build:               "1.4",
+		ImageVariant:        "cloud",
+		ImageURLTemplate:    "https://example.org/{{.Release}}/Fedora-Cloud-Base-Generic-{{.Release}}-{{.Build}}.{{if eq .Arch \"amd64\"}}x86_64{{else}}aarch64{{end}}.qcow2",
+		ChecksumURLTemplate: "https://example.org/{{.Release}}/Fedora-Cloud-{{.Release}}-{{.Build}}-{{if eq .Arch \"amd64\"}}x86_64{{else}}aarch64{{end}}-CHECKSUM",
+	}
+
+	r, err := Resolve(cfg, "distros/fedora", "", Options{Distro: "fedora", Arch: "arm64"})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+
+	if want := "https://example.org/45/Fedora-Cloud-Base-Generic-45-1.4.aarch64.qcow2"; r.ImageURL != want {
+		t.Errorf("ImageURL = %q, want %q", r.ImageURL, want)
+	}
+
+	if want := "https://example.org/45/Fedora-Cloud-45-1.4-aarch64-CHECKSUM"; r.ChecksumURL != want {
+		t.Errorf("ChecksumURL = %q, want %q", r.ChecksumURL, want)
+	}
+}
+
 func TestResolveOpenSUSEBase(t *testing.T) {
 	cfg := DistroConfig{
 		OSVersion:        "15.6",
@@ -298,7 +322,8 @@ func TestLoadDistroSelectsRequestedRelease(t *testing.T) {
 		"  - os_version: \"24.04\"\n" +
 		"    os_release: noble\n" +
 		"  - os_version: \"22.04\"\n" +
-		"    os_release: jammy\n"
+		"    os_release: jammy\n" +
+		"    build: \"2\"\n"
 
 	if err := os.WriteFile(filepath.Join(distroDir, "distro.yaml"), []byte(yamlContent), 0o600); err != nil {
 		t.Fatal(err)
@@ -320,6 +345,10 @@ func TestLoadDistroSelectsRequestedRelease(t *testing.T) {
 
 	if cfg.OSVersion != "22.04" || cfg.OSRelease != "jammy" {
 		t.Errorf("selected release = %q/%q, want 22.04/jammy", cfg.OSVersion, cfg.OSRelease)
+	}
+
+	if cfg.Build != "2" {
+		t.Errorf("selected release build = %q, want 2", cfg.Build)
 	}
 
 	if _, _, err := LoadDistro(root, "multi", "99.04"); err == nil {

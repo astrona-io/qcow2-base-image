@@ -55,6 +55,11 @@ type Release struct {
 	Name      string `yaml:"name"`
 	OSVersion string `yaml:"os_version"`
 	OSRelease string `yaml:"os_release"`
+	// Build is an optional per-release value for the URL templates
+	// ({{.Build}}), for distros whose image file names carry a compose or
+	// build number that differs between releases (Fedora Cloud 44 is 1.7,
+	// 45 is 1.4).
+	Build string `yaml:"build"`
 }
 
 // DistroConfig is the schema of distros/<name>/distro.yaml, with a single
@@ -62,6 +67,7 @@ type Release struct {
 type DistroConfig struct {
 	OSVersion           string
 	OSRelease           string
+	Build               string
 	ImageVariant        string   `yaml:"image_variant"`
 	ImageURLTemplate    string   `yaml:"image_url_template"`
 	ChecksumURLTemplate string   `yaml:"checksum_url_template"`
@@ -183,6 +189,7 @@ func LoadDistro(distrosRoot, distro, osVersion string) (DistroConfig, string, er
 	cfg = DistroConfig{
 		OSVersion:           rel.OSVersion,
 		OSRelease:           rel.OSRelease,
+		Build:               rel.Build,
 		ImageVariant:        raw.ImageVariant,
 		ImageURLTemplate:    raw.ImageURLTemplate,
 		ChecksumURLTemplate: raw.ChecksumURLTemplate,
@@ -413,6 +420,7 @@ func OCIImage(registry, ghUser, repo, tag string) string {
 type templateVars struct {
 	Arch    string
 	Release string
+	Build   string
 }
 
 func renderTemplate(name, tmplStr string, cfg DistroConfig, arch string) (string, error) {
@@ -422,7 +430,7 @@ func renderTemplate(name, tmplStr string, cfg DistroConfig, arch string) (string
 	}
 
 	var buf bytes.Buffer
-	if err := tmpl.Execute(&buf, templateVars{Arch: arch, Release: cfg.OSRelease}); err != nil {
+	if err := tmpl.Execute(&buf, templateVars{Arch: arch, Release: cfg.OSRelease, Build: cfg.Build}); err != nil {
 		return "", fmt.Errorf("executing %s: %w", name, err)
 	}
 
