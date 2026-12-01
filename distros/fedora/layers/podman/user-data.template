@@ -1,0 +1,266 @@
+#cloud-config
+
+# Layer: podman. Applied on top of a finished base image (fresh instance-id,
+# so cloud-init re-runs even though the disk was already sysprepped).
+#
+# For the Podman fundamentals course: rootless Podman on Fedora, with SELinux
+# enforcing, the way Podman is meant to be run.
+#
+# What this layer ships:
+#   - podman, buildah, skopeo, passt (pasta, the rootless network backend),
+#     passt-selinux, container-selinux and podman-compose (the provider
+#     behind `podman compose`) from the Fedora 44 repositories, pinned to the
+#     exact versions below and locked with `dnf versionlock`. Podman 5.8
+#     includes Quadlet and the `podman quadlet` command (added in 5.6).
+#   - SELinux enforcing (checked at build time; containers run as container_t).
+#   - The lab user `student` (the account astrona labs log the learner in
+#     as; astrona's cloud-init finds it already there and only adds its SSH
+#     key and sudo rule) with /etc/subuid and /etc/subgid ranges and lingering
+#     enabled, so its systemd user manager (and with it rootless Quadlet
+#     services) runs without a login session.
+#   - The lab images (lab_image lines below), pulled by tag into student's
+#     rootless storage (~student/.local/share/containers/storage). Every one is
+#     started once at build time; the build fails if one cannot run.
+#
+# Labs must use these fully qualified names and tags (for example
+# docker.io/library/nginx:1.30.8-alpine) to run without a pull. The list with
+# digests is in /etc/astrona-podman/images.txt inside the image.
+#
+# Pinned Fedora versions disappear from the mirrors when Fedora ships an
+# update (the updates repository keeps only the newest build), so a rebuild
+# after an update fails at the install step until the pins below are bumped.
+
+output:
+  all: '| tee -a /var/log/cloud-init-output.log /dev/tty1'
+
+# Same reason as distros/fedora/user-data.template: skip hostnamectl this early.
+preserve_hostname: true
+
+# Base image already created the primary user; re-declaring ssh_authorized_keys
+# re-injects a fresh key since sysprep wiped the old one.
+users:
+  - name: fedora
+    ssh_authorized_keys:
+      - ${SSH_KEY}
+
+package_update: true
+
+packages:
+  - curl
+  - jq
+
+write_files:
+  - path: /usr/local/share/astrona-podman/build.sh
+    permissions: '0755'
+    content: |
+      #!/usr/bin/env bash
+      # Build-time provisioning for the podman layer. Runs once, from
+      # cloud-init runcmd, while the build VM still has network access.
+      set -euxo pipefail
+
+      # Exact EVRs from the Fedora 44 updates repository (the same for
+      # x86_64 and aarch64).
+      PODMAN_VERSION=5:5.8.9-1.fc44
+      BUILDAH_VERSION=2:1.43.5-1.fc44
+      SKOPEO_VERSION=1:1.22.3-1.fc44
+      PASST_VERSION=0^20261002.gcba3570-1.fc44
+      PODMAN_COMPOSE_VERSION=1.6.0-1.fc44
+      CONTAINER_SELINUX_VERSION=4:2.251.0-1.fc44
+      LAB_USER=student
+
+      # --- Packages ------------------------------------------------------------
+      declare -A pins=(
+        [podman]=$PODMAN_VERSION
+        [buildah]=$BUILDAH_VERSION
+        [skopeo]=$SKOPEO_VERSION
+        [passt]=$PASST_VERSION
+        [passt-selinux]=$PASST_VERSION
+        [podman-compose]=$PODMAN_COMPOSE_VERSION
+        [container-selinux]=$CONTAINER_SELINUX_VERSION
+      )
+      specs=()
+      for name in "${!pins[@]}"; do
+        specs+=("$name-${pins[$name]}")
+      done
+      dnf install -y "${specs[@]}"
+      for name in "${!pins[@]}"; do
+        test "$(rpm -q --qf '%{EVR}' "$name")" = "${pins[$name]}"
+      done
+      dnf versionlock add "${!pins[@]}"
+      podman --version
+      podman quadlet --help >/dev/null
+      buildah --version
+      skopeo --version
+      podman-compose --version
+      pasta --version
+
+      # --- SELinux -------------------------------------------------------------
+      test "$(getenforce)" = Enforcing
+
+      # --- Lab user --------------------------------------------------------------
+      if ! getent passwd "$LAB_USER" >/dev/null; then
+        useradd --create-home --shell /bin/bash "$LAB_USER"
+      fi
+      # useradd allocates subordinate ids from /etc/login.defs; rootless
+      # Podman needs both ranges.
+      grep -q "^$LAB_USER:" /etc/subuid
+      grep -q "^$LAB_USER:" /etc/subgid
+      loginctl enable-linger "$LAB_USER"
+      test -f "/var/lib/systemd/linger/$LAB_USER"
+      uid=$(id -u "$LAB_USER")
+      systemctl start "user@$uid.service"
+      for _ in $(seq 1 30); do
+        [ -S "/run/user/$uid/bus" ] && break
+        sleep 1
+      done
+      test -S "/run/user/$uid/bus"
+
+      # Run a command as the lab user, in its rootless environment.
+      as_user() {
+        (cd "/home/$LAB_USER" && runuser -u "$LAB_USER" -- env \
+          HOME="/home/$LAB_USER" USER="$LAB_USER" LOGNAME="$LAB_USER" \
+          XDG_RUNTIME_DIR="/run/user/$uid" \
+          DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+          PODMAN_COMPOSE_WARNING_LOGS=false \
+          "$@")
+      }
+      as_user podman info --format json > /tmp/astrona-podman-info.json
+      jq -e '.host.security.rootless == true' /tmp/astrona-podman-info.json
+      jq -e '.host.security.selinuxEnabled == true' /tmp/astrona-podman-info.json
+      jq -e '.host.rootlessNetworkCmd == "pasta"' /tmp/astrona-podman-info.json
+      rm -f /tmp/astrona-podman-info.json
+
+      # --- Lab images (rootless, in the lab user's storage) ----------------------
+      # Pulled by tag, then started once with a command that proves the image
+      # runs (an image whose layers did not unpack fails here, not in a lab).
+      lab_images=()
+      lab_image() {
+        local image=$1
+        shift
+        as_user podman pull "$image"
+        as_user podman run --rm --network none --entrypoint "$1" "$image" "${@:2}" >/dev/null
+        echo "image run check passed: $image"
+        lab_images+=("$image")
+      }
+      as_user podman pull quay.io/podman/hello:latest
+      as_user podman run --rm --network none quay.io/podman/hello:latest | grep -q 'Hello Podman World'
+      lab_images+=(quay.io/podman/hello:latest)
+      lab_image docker.io/library/nginx:1.30.8-alpine nginx -v
+      lab_image docker.io/library/redis:8.8.4-alpine redis-server --version
+      lab_image docker.io/library/postgres:18.7-alpine postgres --version
+      lab_image docker.io/library/alpine:3.24.4 cat /etc/alpine-release
+      lab_image docker.io/library/registry:3.1.2 registry --version
+
+      # Containers run confined by SELinux.
+      as_user podman run --rm --network none docker.io/library/alpine:3.24.4 \
+        cat /proc/self/attr/current | grep -q ':container_t:'
+
+      # Rootless networking (pasta) end to end: the lab registry on a published
+      # port, a push to it, a pull back.
+      as_user podman run -d --name astrona-registry-check -p 127.0.0.1:5000:5000 \
+        docker.io/library/registry:3.1.2
+      for _ in $(seq 1 30); do
+        curl -fsS -o /dev/null http://127.0.0.1:5000/v2/ 2>/dev/null && break
+        sleep 1
+      done
+      as_user podman tag docker.io/library/alpine:3.24.4 localhost:5000/astrona-check:1
+      as_user podman push --tls-verify=false localhost:5000/astrona-check:1
+      as_user podman rmi localhost:5000/astrona-check:1
+      as_user podman pull --tls-verify=false localhost:5000/astrona-check:1
+      as_user podman rmi localhost:5000/astrona-check:1
+      as_user podman rm -f astrona-registry-check
+
+      # Build (podman build and buildah), skopeo and Compose, offline, from the
+      # pre-pulled images only.
+      check_dir=$(mktemp -d)
+      printf 'FROM docker.io/library/alpine:3.24.4\nRUN echo built > /built\nCMD ["cat", "/built"]\n' > "$check_dir/Containerfile"
+      cat > "$check_dir/compose.yaml" <<'COMPOSE'
+      services:
+        cache:
+          image: docker.io/library/redis:8.8.4-alpine
+      COMPOSE
+      chown -R "$LAB_USER:$LAB_USER" "$check_dir"
+      chmod 0755 "$check_dir"
+      as_user podman build --pull=never -t localhost/astrona-build-check:1 "$check_dir"
+      test "$(as_user podman run --rm localhost/astrona-build-check:1)" = built
+      as_user podman rmi localhost/astrona-build-check:1
+      as_user buildah from --pull-never --name astrona-buildah-check docker.io/library/alpine:3.24.4
+      as_user buildah rm astrona-buildah-check
+      as_user skopeo inspect containers-storage:docker.io/library/alpine:3.24.4 >/dev/null
+      as_user podman compose -p astrona-compose-check -f "$check_dir/compose.yaml" up -d
+      compose_ok=no
+      for _ in $(seq 1 30); do
+        cid=$(as_user podman ps -q --filter label=io.podman.compose.project=astrona-compose-check)
+        if [ -n "$cid" ] && as_user podman exec "$cid" redis-cli ping 2>/dev/null | grep -qx PONG; then
+          compose_ok=yes
+          break
+        fi
+        sleep 1
+      done
+      test "$compose_ok" = yes
+      as_user podman compose -p astrona-compose-check -f "$check_dir/compose.yaml" down
+      rm -rf "$check_dir"
+
+      # Quadlet: a rootless .container unit, started by the user's systemd.
+      quadlet_dir="/home/$LAB_USER/.config/containers/systemd"
+      as_user mkdir -p "$quadlet_dir"
+      as_user tee "$quadlet_dir/astrona-check.container" >/dev/null <<'QUADLET'
+      [Container]
+      Image=docker.io/library/nginx:1.30.8-alpine
+      Pull=never
+      PublishPort=127.0.0.1:8080:80
+      QUADLET
+      as_user systemctl --user daemon-reload
+      as_user podman quadlet list | grep -q astrona-check
+      as_user systemctl --user start astrona-check.service
+      quadlet_ok=no
+      for _ in $(seq 1 30); do
+        if curl -fsS http://127.0.0.1:8080/ 2>/dev/null | grep -qi nginx; then
+          quadlet_ok=yes
+          break
+        fi
+        sleep 1
+      done
+      test "$quadlet_ok" = yes
+      as_user systemctl --user stop astrona-check.service
+      rm -f "$quadlet_dir/astrona-check.container"
+      as_user systemctl --user daemon-reload
+
+      # Nothing but the lab images is left behind.
+      as_user podman rm -a -f
+      as_user podman volume prune -f
+      test -z "$(as_user podman ps -aq)"
+      for image in "${lab_images[@]}"; do
+        as_user podman image exists "$image"
+      done
+
+      # --- Record what this image contains -----------------------------------
+      install -d -m 0755 /etc/astrona-podman
+      {
+        echo "LAB_USER=$LAB_USER"
+        echo "PODMAN_VERSION=$PODMAN_VERSION"
+        echo "BUILDAH_VERSION=$BUILDAH_VERSION"
+        echo "SKOPEO_VERSION=$SKOPEO_VERSION"
+        echo "PASST_VERSION=$PASST_VERSION"
+        echo "PODMAN_COMPOSE_VERSION=$PODMAN_COMPOSE_VERSION"
+        echo "CONTAINER_SELINUX_VERSION=$CONTAINER_SELINUX_VERSION"
+      } > /etc/astrona-podman/versions.env
+      as_user podman images --digests --format '{{.Repository}}:{{.Tag}} {{.Digest}}' | sort > /etc/astrona-podman/images.txt
+      cat /etc/astrona-podman/versions.env /etc/astrona-podman/images.txt
+
+runcmd:
+  - /usr/local/share/astrona-podman/build.sh
+  - |
+    mkdir -p /etc/motd.d
+    cat << 'EOF' > /etc/motd.d/99-astrona-podman
+    ======================================================================
+      PODMAN PRACTICE IMAGE (rootless, SELinux enforcing)
+    ======================================================================
+     Versions:            /etc/astrona-podman/versions.env
+     Pre-pulled images:   podman images   (as student; exact tags only)
+     Quadlet units:       ~/.config/containers/systemd/
+    ======================================================================
+    EOF
+
+# No power_state reboot here on purpose -- see distros/ubuntu/user-data.template
+# for why: it would race astroimg pipeline's automated post-cloud-init sysprep.
