@@ -9,26 +9,37 @@
 # What this layer ships:
 #   - podman, buildah, skopeo, passt (pasta, the rootless network backend),
 #     passt-selinux, container-selinux and podman-compose (the provider
-#     behind `podman compose`) from the Fedora 44 repositories, pinned to the
-#     exact versions below and locked with `dnf versionlock`. Podman 5.8
-#     includes Quadlet and the `podman quadlet` command (added in 5.6).
+#     behind `podman compose`), pinned per Fedora release to the exact
+#     versions in build.sh and locked with `dnf versionlock`:
+#       Fedora 44: Podman 5.8.9 from the updates repository.
+#       Fedora 45: Podman 6.1.3 from the frozen release repository
+#         ("fedora", never "updates"), the same repository and versions the
+#         Podman course installs, so the course's own install step is a
+#         no-op on this image.
+#     Both include Quadlet and the `podman quadlet` command (added in 5.6).
 #   - SELinux enforcing (checked at build time; containers run as container_t).
 #   - The lab user `student` (the account astrona labs log the learner in
 #     as; astrona's cloud-init finds it already there and only adds its SSH
 #     key and sudo rule) with /etc/subuid and /etc/subgid ranges and lingering
 #     enabled, so its systemd user manager (and with it rootless Quadlet
 #     services) runs without a login session.
-#   - The lab images (lab_image lines below), pulled by tag into student's
-#     rootless storage (~student/.local/share/containers/storage). Every one is
-#     started once at build time; the build fails if one cannot run.
+#   - The lab images (lab_image lines below) in student's rootless storage
+#     (~student/.local/share/containers/storage), stored under their tag.
+#     Images given as name:tag@sha256:digest are copied by that digest (the
+#     Podman course pins every image this way), others are pulled by tag.
+#     Every one is started once at build time; the build fails if one cannot
+#     run. The lab registry image is also in root's storage, for a registry
+#     run as a root container.
 #
 # Labs must use these fully qualified names and tags (for example
 # docker.io/library/nginx:1.30.8-alpine) to run without a pull. The list with
 # digests is in /etc/astrona-podman/images.txt inside the image.
 #
-# Pinned Fedora versions disappear from the mirrors when Fedora ships an
-# update (the updates repository keeps only the newest build), so a rebuild
-# after an update fails at the install step until the pins below are bumped.
+# Pinned versions from the Fedora 44 updates repository disappear from the
+# mirrors when Fedora ships an update (the updates repository keeps only the
+# newest build), so a Fedora 44 rebuild after an update fails at the install
+# step until its pins are bumped. The Fedora 45 pins come from the frozen
+# release repository and do not move.
 
 output:
   all: '| tee -a /var/log/cloud-init-output.log /dev/tty1'
@@ -58,14 +69,35 @@ write_files:
       # cloud-init runcmd, while the build VM still has network access.
       set -euxo pipefail
 
-      # Exact EVRs from the Fedora 44 updates repository (the same for
-      # x86_64 and aarch64).
-      PODMAN_VERSION=5:5.8.9-1.fc44
-      BUILDAH_VERSION=2:1.43.5-1.fc44
-      SKOPEO_VERSION=1:1.22.3-1.fc44
-      PASST_VERSION=0^20261002.gcba3570-1.fc44
-      PODMAN_COMPOSE_VERSION=1.6.0-1.fc44
-      CONTAINER_SELINUX_VERSION=4:2.251.0-1.fc44
+      # Exact EVRs per Fedora release (the same for x86_64 and aarch64).
+      . /etc/os-release
+      case "$VERSION_ID" in
+        44)
+          # Fedora 44 updates repository.
+          DNF_REPO_ARGS=()
+          PODMAN_VERSION=5:5.8.9-1.fc44
+          BUILDAH_VERSION=2:1.43.5-1.fc44
+          SKOPEO_VERSION=1:1.22.3-1.fc44
+          PASST_VERSION=0^20261002.gcba3570-1.fc44
+          PODMAN_COMPOSE_VERSION=1.6.0-1.fc44
+          CONTAINER_SELINUX_VERSION=4:2.251.0-1.fc44
+          ;;
+        45)
+          # Fedora 45 frozen release repository ("fedora"), never "updates":
+          # the Podman course installs from it too.
+          DNF_REPO_ARGS=(--repo=fedora)
+          PODMAN_VERSION=5:6.1.3-1.fc45
+          BUILDAH_VERSION=2:1.45.1-1.fc45
+          SKOPEO_VERSION=1:1.24.1-1.fc45
+          PASST_VERSION=0^20260728.gf8df3f1-2.fc45
+          PODMAN_COMPOSE_VERSION=1.6.0-2.fc45
+          CONTAINER_SELINUX_VERSION=4:2.251.0-1.fc45
+          ;;
+        *)
+          echo "podman layer: no package pins for Fedora $VERSION_ID" >&2
+          exit 1
+          ;;
+      esac
       LAB_USER=student
 
       # --- Packages ------------------------------------------------------------
@@ -82,7 +114,7 @@ write_files:
       for name in "${!pins[@]}"; do
         specs+=("$name-${pins[$name]}")
       done
-      dnf install -y "${specs[@]}"
+      dnf install -y "${DNF_REPO_ARGS[@]}" "${specs[@]}"
       for name in "${!pins[@]}"; do
         test "$(rpm -q --qf '%{EVR}' "$name")" = "${pins[$name]}"
       done
@@ -131,25 +163,64 @@ write_files:
       rm -f /tmp/astrona-podman-info.json
 
       # --- Lab images (rootless, in the lab user's storage) ----------------------
-      # Pulled by tag, then started once with a command that proves the image
-      # runs (an image whose layers did not unpack fails here, not in a lab).
+      # fetch_image <user|root> <name:tag[@sha256:digest]>
+      # With a digest: copied by that digest and stored under the tag (Docker
+      # Hub images from mirror.gcr.io first: same digests, no pull rate
+      # limit). Without one: pulled by tag.
+      fetch_image() {
+        local store=$1 ref=$2 tagged name digest source attempt
+        local run=(as_user)
+        [ "$store" = root ] && run=()
+        tagged=${ref%@*}
+        if [ "$tagged" = "$ref" ]; then
+          "${run[@]}" podman pull "$tagged"
+          return 0
+        fi
+        digest=${ref#*@}
+        name=${tagged%:*}
+        local sources=("$name@$digest")
+        case "$name" in
+          docker.io/*) sources=("mirror.gcr.io/${name#docker.io/}@$digest" "$name@$digest") ;;
+        esac
+        for attempt in 1 2 3 4; do
+          for source in "${sources[@]}"; do
+            if "${run[@]}" skopeo copy -q "docker://$source" "containers-storage:$tagged"; then
+              "${run[@]}" podman image inspect --format '{{.Digest}} {{.RepoDigests}}' "$tagged"
+              return 0
+            fi
+          done
+          sleep $((attempt * 10))
+        done
+        echo "could not fetch $ref" >&2
+        return 1
+      }
+      # Fetched, then started once with a command that proves the image runs
+      # (an image whose layers did not unpack fails here, not in a lab).
       lab_images=()
       lab_image() {
-        local image=$1
+        local ref=$1 image=${1%@*}
         shift
-        as_user podman pull "$image"
+        fetch_image user "$ref"
         as_user podman run --rm --network none --entrypoint "$1" "$image" "${@:2}" >/dev/null
         echo "image run check passed: $image"
         lab_images+=("$image")
       }
-      as_user podman pull quay.io/podman/hello:latest
+      # The images the Podman course pins (tag and multi-arch index digest),
+      # plus redis and alpine.
+      fetch_image user quay.io/podman/hello:latest@sha256:41316c18917a27a359ee3191fd8f43559d30592f82a144bbc59d9d44790f6e7a
       as_user podman run --rm --network none quay.io/podman/hello:latest | grep -q 'Hello Podman World'
       lab_images+=(quay.io/podman/hello:latest)
-      lab_image docker.io/library/nginx:1.30.8-alpine nginx -v
+      lab_image docker.io/library/nginx:1.30.8-alpine@sha256:8eb04fe3b385090e9aa02961f77398ad09b6bf33ab07f6669a5bb7acce22c0d3 nginx -v
+      lab_image docker.io/library/postgres:18.7-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71 postgres --version
+      lab_image docker.io/valkey/valkey:9.2.1-alpine@sha256:3ad5a213cb1bc2fd4a113c89b6248a88655a6bf1dda69519d04e03cd3e3d2742 valkey-server --version
+      lab_image docker.io/library/registry:3.1.2@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c registry --version
+      lab_image docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec busybox true
       lab_image docker.io/library/redis:8.8.4-alpine redis-server --version
-      lab_image docker.io/library/postgres:18.7-alpine postgres --version
       lab_image docker.io/library/alpine:3.24.4 cat /etc/alpine-release
-      lab_image docker.io/library/registry:3.1.2 registry --version
+      # The lab registry also in root's storage (labs may run it as a root
+      # container, outside the learner's `podman ps`).
+      fetch_image root docker.io/library/registry:3.1.2@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c
+      podman image exists docker.io/library/registry:3.1.2
 
       # Containers run confined by SELinux.
       as_user podman run --rm --network none docker.io/library/alpine:3.24.4 \
@@ -246,6 +317,7 @@ write_files:
         echo "CONTAINER_SELINUX_VERSION=$CONTAINER_SELINUX_VERSION"
       } > /etc/astrona-podman/versions.env
       as_user podman images --digests --format '{{.Repository}}:{{.Tag}} {{.Digest}}' | sort > /etc/astrona-podman/images.txt
+      podman images --digests --format '{{.Repository}}:{{.Tag}} {{.Digest}} (root)' | sort >> /etc/astrona-podman/images.txt
       cat /etc/astrona-podman/versions.env /etc/astrona-podman/images.txt
 
 runcmd:
