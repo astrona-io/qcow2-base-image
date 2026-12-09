@@ -120,6 +120,22 @@ jobs:
             --flatten="$FLATTEN" \
             --cloud-init-timeout "$CLOUD_INIT_TIMEOUT"
 
+      - name: Check first boot of the final image
+        # Boots a throwaway fork of the image about to be uploaded/pushed
+        # with a fresh instance-id and a meta-data hostname, the way a lab VM
+        # boots it, and fails on cloud-init errors or recoverable errors
+        # (astrona shows those as a warning in every lab), a hostname that
+        # was not applied, or a systemd ordering cycle.
+        env:
+          CLOUD_INIT_TIMEOUT: ${{ steps.setup.outputs.cloud_init_timeout }}
+        run: |
+          ./bin/astroimg check-boot \
+            --distro "$DISTRO" \
+            --os-version "$OS_VERSION" \
+            --layer "$LAYER" \
+            --arch "$ARCH" \
+            --cloud-init-timeout "$CLOUD_INIT_TIMEOUT"
+
       - name: Show guest serial console
         # Headless QEMU writes the guest's serial console to
         # .runtime/<tag>-console.log. When a boot stalls, its tail shows

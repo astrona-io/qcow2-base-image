@@ -78,6 +78,7 @@ func init() {
 		cleanCmd,
 		pipelineCmd,
 		testBootCmd,
+		checkBootCmd,
 		getCmd,
 	)
 }
