@@ -168,6 +168,8 @@ For flattened layers and base images, only the standalone QCOW2 image is require
 
 > Both commands require the image to already exist. Use `astroimg build` before `test-boot`, or `astroimg push` before `test-oci`.
 
+`astroimg check-boot` (same flags as `test-boot`) boots the same kind of throwaway fork headless, with a meta-data hostname, and exits non-zero when first boot is not clean: cloud-init errors or recoverable errors (astrona shows those as a warning in every lab run), a hostname that was not applied, or a systemd ordering cycle. `build-image.yml` runs it on every image before uploading or pushing it.
+
 ### Build/install the CLI
 
 ```bash

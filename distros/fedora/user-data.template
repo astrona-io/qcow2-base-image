@@ -28,6 +28,28 @@ users:
     ssh_authorized_keys:
       - ${SSH_KEY}
 
+# For the VMs booted from this image (not this build VM, which keeps
+# preserve_hostname above): Fedora's cloud-init units leave out the
+# dbus.socket ordering RHEL's carry, so in the local (pre-network) stage
+# `hostnamectl set-hostname` can run before the system bus socket exists
+# ("Failed to connect to system scope bus via local transport"). cloud-init
+# then sets the hostname in its network stage, but the local-stage failure
+# stays in `cloud-init status` as recoverable errors, which astrona prints as
+# a warning in every lab run. Ordering the local stage after dbus.socket
+# makes the first attempt succeed. cloud-init-local.service is a trigger
+# shim with DefaultDependencies=no ordered only before network-pre.target,
+# and nothing on the way to dbus.socket (sysinit.target) waits for it, so
+# this adds no ordering cycle (`astroimg check-boot` fails on one).
+write_files:
+  - path: /etc/systemd/system/cloud-init-local.service.d/10-astrona-after-dbus.conf
+    permissions: '0644'
+    content: |
+      # Set by astrona-io/qcow2-base-image: hostnamectl in cloud-init's local
+      # stage needs the system bus socket.
+      [Unit]
+      Wants=dbus.socket
+      After=dbus.socket
+
 chpasswd:
   list: |
     fedora:fedora
