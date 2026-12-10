@@ -128,13 +128,15 @@ jobs:
         # was not applied, or a systemd ordering cycle.
         env:
           CLOUD_INIT_TIMEOUT: ${{ steps.setup.outputs.cloud_init_timeout }}
+          HOSTKEY_TIMEOUT: ${{ steps.setup.outputs.hostkey_timeout }}
         run: |
           ./bin/astroimg check-boot \
             --distro "$DISTRO" \
             --os-version "$OS_VERSION" \
             --layer "$LAYER" \
             --arch "$ARCH" \
-            --cloud-init-timeout "$CLOUD_INIT_TIMEOUT"
+            --cloud-init-timeout "$CLOUD_INIT_TIMEOUT" \
+            --hostkey-timeout "$HOSTKEY_TIMEOUT"
 
       - name: Show guest serial console
         # Headless QEMU writes the guest's serial console to

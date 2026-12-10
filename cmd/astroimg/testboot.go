@@ -191,12 +191,12 @@ func newTestFork(ctx context.Context, buildDir, artifactPath, arch string, sshPo
 
 	fmt.Println("waiting for VM SSH host key...")
 
-	// Same 10-minute budget as `run`'s own boot wait (see startVM):
+	// --hostkey-timeout, the same budget as `run`'s boot wait (see startVM).
 	// systemd-networkd-wait-online alone can burn ~90-120s on images built
-	// before the wait-online mask fix, and a layer's multi-level backing
-	// chain (fork -> layer -> compressed base) adds real decompression
-	// overhead on top of that.
-	if err := qemurun.WaitAndPinHostKey(ctx, fork.knownHostsFile, sshPort, 10*time.Minute); err != nil {
+	// before the wait-online mask fix, a layer's multi-level backing chain
+	// adds decompression overhead, and under TCG (no /dev/kvm, as on
+	// GitHub's arm64 runners) first boot takes far longer than 10 minutes.
+	if err := qemurun.WaitAndPinHostKey(ctx, fork.knownHostsFile, sshPort, flagHostKeyTimeout); err != nil {
 		fork.cleanup()
 		return nil, fmt.Errorf("fork never came up: %w", err)
 	}

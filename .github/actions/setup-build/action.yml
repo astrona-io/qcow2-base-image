@@ -17,6 +17,9 @@ outputs:
   cloud_init_timeout:
     description: "--cloud-init-timeout value sized for the detected accel"
     value: ${{ steps.kvm.outputs.cloud_init_timeout }}
+  hostkey_timeout:
+    description: "--hostkey-timeout value sized for the detected accel"
+    value: ${{ steps.kvm.outputs.hostkey_timeout }}
 
 runs:
   using: composite
@@ -78,10 +81,12 @@ runs:
           echo "KVM available"
           echo "accel=kvm" >> "$GITHUB_OUTPUT"
           echo "cloud_init_timeout=90m" >> "$GITHUB_OUTPUT"
+          echo "hostkey_timeout=20m" >> "$GITHUB_OUTPUT"
         else
           echo "::warning::/dev/kvm not usable on this runner instance -- astroimg will fall back to TCG software emulation, which is much slower"
           echo "accel=tcg" >> "$GITHUB_OUTPUT"
           echo "cloud_init_timeout=240m" >> "$GITHUB_OUTPUT"
+          echo "hostkey_timeout=60m" >> "$GITHUB_OUTPUT"
         fi
 
     - name: Set up oras
